@@ -63,7 +63,9 @@ Add real usage examples once the package API is implemented. <!-- TODO -->
 | 📂 `src` | Library source code (the published package) |
 | 🧪 `tests` | Unit & integration tests |
 | 🎯 `samples` | Runnable usage samples |
+<!--#if (includeBenchmarks) -->
 | ⚡ `benchmarks` | Performance benchmarks |
+<!--#endif -->
 | ⚙️ `.github` | CI/CD & repo config |
 | 📄 | Notable single file |
 
@@ -75,8 +77,10 @@ Add real usage examples once the package API is implemented. <!-- TODO -->
 │   └── 📄 NuGetPackage.UnitTests.csproj
 ├── 🎯 samples
 │   └── 📄 NuGetPackage.Samples.Console.csproj
+<!--#if (includeBenchmarks) -->
 ├── ⚡ benchmarks
 │   └── 📄 NuGetPackage.Benchmarks.csproj
+<!--#endif -->
 ├── ⚙️ .github/workflows
 ├── 📄 NuGetPackage.sln
 ├── 📄 README.md
@@ -93,10 +97,12 @@ Targets `net10.0`.
 dotnet test
 ```
 
+<!--#if (includeBenchmarks) -->
 ## ⚡ Benchmarks
 
 Performance benchmarks live in `benchmarks/`. Run with `dotnet run -c Release` from the benchmark project.
 
+<!--#endif -->
 ## 🤝 Contributing
 
 Contributions are welcome! Please open an issue or pull request on [GitHub](https://github.com/__GITHUB_OWNER__/Atya.Templates.NuGetPackage).
