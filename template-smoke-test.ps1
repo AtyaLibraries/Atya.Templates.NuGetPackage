@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Installs this template locally and verifies naming normalization, option
+  Packs this template, installs the packed artifact into a fresh hive and verifies naming normalization, option
   variants, generated repository lifecycle commands, and naming enforcement.
 .EXAMPLE
   ./template-smoke-test.ps1
@@ -359,6 +359,107 @@ function Assert-GeneratedNaming {
     }
 }
 
+function New-TemplatePackage {
+    # ATYA-076: the template is verified from the packed artifact users install, not from the source folder.
+    $packDirectory = Join-Path $scratchRoot "template-package"
+    New-Item -ItemType Directory -Path $packDirectory | Out-Null
+
+    Invoke-NativeCommand -Description "Template pack" -Command {
+        dotnet pack (Join-Path $repoRoot "Atya.Templates.NuGetPackage.csproj") --configuration Release --output $packDirectory --verbosity minimal | Out-Host
+    }
+
+    $packages = @(Get-ChildItem -Path $packDirectory -Filter "*.nupkg")
+    if ($packages.Count -ne 1) {
+        throw "Expected exactly one template .nupkg, found $($packages.Count)."
+    }
+
+    return $packages[0].FullName
+}
+
+function Assert-TemplatePackageContents {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PackagePath
+    )
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
+    try {
+        $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+
+        $required = @(
+            "PACKAGE_README.md",
+            "content/.template.config/template.json",
+            "content/README.template.md",
+            "content/Directory.Packages.props",
+            "content/global.json",
+            "content/.github/workflows/ci.yml",
+            "content/.github/workflows/dependency-review.yml"
+        )
+        $missing = $required | Where-Object { $entries -notcontains $_ }
+        if ($missing) {
+            throw "The template package is missing required entries:`n$($missing -join "`n")"
+        }
+
+        # Maintainer-only files and build output must never ship to template users.
+        $forbidden = $entries | Where-Object {
+            $_ -match '(^|/)(bin|obj|artifacts|\.git)/' -or
+            $_ -like "*template-smoke-test.ps1" -or
+            $_ -like "*workflows/test-template.yml"
+        }
+        if ($forbidden) {
+            throw "The template package contains files that must not ship:`n$($forbidden -join "`n")"
+        }
+
+        $nuspecEntry = $archive.Entries | Where-Object { $_.FullName -like "*.nuspec" } | Select-Object -First 1
+        $reader = New-Object System.IO.StreamReader($nuspecEntry.Open())
+        try {
+            $nuspec = $reader.ReadToEnd()
+        }
+        finally {
+            $reader.Dispose()
+        }
+
+        if ($nuspec -notmatch 'packageType name="Template"') {
+            throw "The template package is not typed as a Template."
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
+function Assert-WorkflowsArePinned {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $workflowDirectory = Join-Path $Path ".github/workflows"
+    if (-not (Test-Path -LiteralPath $workflowDirectory)) {
+        return
+    }
+
+    foreach ($file in Get-ChildItem -Path $workflowDirectory -Filter "*.yml" -File) {
+        foreach ($line in Get-Content -LiteralPath $file.FullName) {
+            if ($line -match '^\s*-?\s*uses:\s*(\S+)') {
+                $reference = $Matches[1]
+                if ($reference.StartsWith("./")) {
+                    continue
+                }
+
+                if ($reference -notmatch '@[0-9a-f]{40}$') {
+                    throw "$($file.Name) uses '$reference', which is not pinned to a full commit SHA."
+                }
+
+                if ($line -notmatch '#\s*v?\d') {
+                    throw "$($file.Name) pins '$reference' without a version comment."
+                }
+            }
+        }
+    }
+}
+
 function Assert-RepositoryHasNoPublishPath {
     # ATYA-017: releases go through AtyaLibraries/publisher only. This repository's own
     # workflows (and the generated variants) must not publish, sign, or request OIDC.
@@ -503,6 +604,23 @@ function Invoke-SmokeScenario {
     } | Out-Host
 
     Assert-GeneratedNaming -Scenario $Scenario -OutputPath $outputPath
+    Assert-WorkflowsArePinned -Path $outputPath
+
+    $readme = Get-Content -LiteralPath (Join-Path $outputPath "README.md") -Raw
+    $benchmarkSection = '(?m)^## .*Benchmarks\s*$'
+    $benchmarkFolder = '`benchmarks/`'
+    if ($readme -match '#if|#endif') {
+        throw "[$($Scenario.Name)] README still contains template conditional markers."
+    }
+
+    $mentionsBenchmarks = ($readme -match $benchmarkSection) -or $readme.Contains($benchmarkFolder)
+    if ($Scenario.ExpectBenchmarks -and -not $mentionsBenchmarks) {
+        throw "[$($Scenario.Name)] README does not mention benchmarks although they were generated."
+    }
+
+    if (-not $Scenario.ExpectBenchmarks -and ($mentionsBenchmarks -or $readme -cmatch 'benchmarks')) {
+        throw "[$($Scenario.Name)] README mentions benchmarks although they were not generated."
+    }
 
     if ($Scenario.RunLifecycle) {
         Invoke-GeneratedLifecycle -Scenario $Scenario -OutputPath $outputPath | Out-Host
@@ -696,9 +814,14 @@ try {
     Assert-RepositoryHasNoPublishPath
     Write-Host "[Release path] No repository-local publishing path found." -ForegroundColor Green
 
-    Write-Host "`nInstalling template from $repoRoot..." -ForegroundColor Yellow
+    Write-Host "`nPacking the template..." -ForegroundColor Yellow
+    $templatePackage = New-TemplatePackage
+    Assert-TemplatePackageContents -PackagePath $templatePackage
+    Write-Host "[Package] Contents verified: $(Split-Path $templatePackage -Leaf)" -ForegroundColor Green
+
+    Write-Host "`nInstalling the packed template into a fresh hive..." -ForegroundColor Yellow
     Invoke-NativeCommand -Description "Template installation" -Command {
-        dotnet new install "$repoRoot" --force --debug:custom-hive $templateHive | Out-Null
+        dotnet new install "$templatePackage" --force --debug:custom-hive $templateHive | Out-Null
     }
 
     $scenarioOutputs = @{}
